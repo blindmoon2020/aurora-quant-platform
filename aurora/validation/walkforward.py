@@ -1,24 +1,16 @@
-"""Walk-forward validation: the only honest way to report parameters.
+"""Walk-forward validation with embargo gap between in-sample and out-of-sample."""
 
-Divide the series into consecutive out-of-sample blocks. For each block, choose
-parameters on the data before it, then trade the block with those parameters.
-The number that comes out is what a person could actually have earned, minus
-the benefit of hindsight.
-
-An embargo gap sits between in-sample and out-of-sample: a position opened at
-the end of the training window would still be open in the test window, and
-letting that leak is a classic way to invent performance.
-"""
 from __future__ import annotations
 
 import itertools
 from dataclasses import dataclass, field, replace
+from statistics import median
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
-from ..backtest.metrics import Metrics, Trade
+from ..backtest.metrics import Metrics, Trade, periods_per_year_for
 from ..backtest.runner import BacktestRun, run_backtest
-from ..execution.paper import PaperBroker
 from ..core.types import Candle
+from ..execution.paper import PaperBroker
 from ..strategies.dna import StrategyDna
 
 
@@ -26,13 +18,15 @@ from ..strategies.dna import StrategyDna
 class Fold:
     index: int
     is_start: int
-    is_end: int          # exclusive
+    is_end: int
     oos_start: int
-    oos_end: int         # exclusive
+    oos_end: int
 
     def describe(self) -> str:
-        return (f"fold {self.index}: IS [{self.is_start}:{self.is_end}] "
-                f"OOS [{self.oos_start}:{self.oos_end}]")
+        return (
+            f"fold {self.index}: IS [{self.is_start}:{self.is_end}] "
+            f"OOS [{self.oos_start}:{self.oos_end}]"
+        )
 
 
 @dataclass
@@ -67,6 +61,8 @@ def make_folds(
         raise ValueError("n_folds must be >= 1")
     if not 0 < is_fraction < 1:
         raise ValueError("is_fraction must be in (0, 1)")
+    if embargo_bars < 0:
+        raise ValueError("embargo_bars must be >= 0")
     oos_len = n_bars // (n_folds + 1)
     if oos_len < 10:
         raise ValueError(f"series too short for {n_folds} folds ({n_bars} bars)")
@@ -119,8 +115,8 @@ def run_walk_forward(
     execution_lag: int = 1,
     broker_factory: Optional[Callable[[], PaperBroker]] = None,
 ) -> WalkForwardResult:
-    candles = list(candles)
-    folds = make_folds(len(candles), n_folds, is_fraction, embargo_bars)
+    candle_list = list(candles)
+    folds = make_folds(len(candle_list), n_folds, is_fraction, embargo_bars)
     configs = expand_grid(grid)
     results: List[FoldResult] = []
     trial_srs: List[float] = []
@@ -129,16 +125,18 @@ def run_walk_forward(
     balance = starting_balance
 
     for fold in folds:
-        is_slice = candles[fold.is_start:fold.is_end]
-        oos_slice = candles[fold.oos_start:fold.oos_end]
+        is_slice = candle_list[fold.is_start : fold.is_end]
+        oos_slice = candle_list[fold.oos_start : fold.oos_end]
         scores: Dict[str, float] = {}
-        best_score, best_params, best_run = float("-inf"), None, None
+        best_score, best_params = float("-inf"), None
 
         for params in configs:
             trial = replace(dna, params={**dna.params, **params})
             try:
                 run = run_backtest(
-                    is_slice, trial, starting_balance=starting_balance,
+                    is_slice,
+                    trial,
+                    starting_balance=starting_balance,
                     execution_lag=execution_lag,
                     broker=broker_factory() if broker_factory else None,
                 )
@@ -150,18 +148,23 @@ def run_walk_forward(
             if run.metrics.count >= min_trades:
                 trial_srs.append(run.metrics.sharpe)
             if score > best_score:
-                best_score, best_params, best_run = score, params, run
+                best_score, best_params = score, params
 
         if best_params is None:
             continue
 
         oos_dna = replace(dna, params={**dna.params, **best_params})
         oos_run = run_backtest(
-            oos_slice, oos_dna, starting_balance=balance, execution_lag=execution_lag,
+            oos_slice,
+            oos_dna,
+            starting_balance=balance,
+            execution_lag=execution_lag,
             broker=broker_factory() if broker_factory else None,
         )
-        for trade in oos_run.trades:
-            stitched_trades.append(trade)
+        if not oos_run.metrics.equity_curve:
+            continue
+
+        stitched_trades.extend(oos_run.trades)
         stitched_curve.extend(
             balance + (eq - balance) if i == 0 else eq
             for i, eq in enumerate(oos_run.metrics.equity_curve)
@@ -181,22 +184,22 @@ def run_walk_forward(
 
     metrics = Metrics(starting_balance=starting_balance)
     metrics.trades = stitched_trades
-    metrics.equity_curve = stitched_curve
-    metrics.mtm_curve = stitched_curve
+    final_curve = stitched_curve if stitched_curve else [starting_balance]
+    metrics.equity_curve = final_curve
+    metrics.mtm_curve = final_curve
+
     prev = starting_balance
-    returns = []
-    for eq in stitched_curve:
+    returns: List[float] = []
+    for eq in final_curve:
         returns.append((eq / prev - 1.0) if prev > 0 else 0.0)
         prev = eq
     metrics.bar_returns = returns
-    metrics.signals = sum(f.oos_run.metrics.signals for f in results if f)
-    metrics.approved = sum(f.oos_run.metrics.approved for f in results if f)
-    metrics.rejected = sum(f.oos_run.metrics.rejected for f in results if f)
-    if candles:
-        from ..backtest.metrics import periods_per_year_for
-        from statistics import median
+    metrics.signals = sum(f.oos_run.metrics.signals for f in results)
+    metrics.approved = sum(f.oos_run.metrics.approved for f in results)
+    metrics.rejected = sum(f.oos_run.metrics.rejected for f in results)
 
-        deltas = sorted(b.ts - a.ts for a, b in zip(candles, candles[1:]))
+    if len(candle_list) >= 2:
+        deltas = sorted(b.ts - a.ts for a, b in zip(candle_list, candle_list[1:]) if b.ts > a.ts)
         metrics.periods_per_year = periods_per_year_for(
             int(median(deltas)) if deltas else 86400
         )
