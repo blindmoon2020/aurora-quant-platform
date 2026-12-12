@@ -1,25 +1,16 @@
-"""A written contract for the core, so "do not damage it" is enforced by code.
+"""Written contract for the core public surface so silent removals are caught."""
 
-The instruction "protect the core" fails in a specific way: not by a dramatic deletion,
-but by a quiet one. A refactor removes `trend_brake`, the module still imports, one path
-silently stops braking, and nobody notices for weeks. That is what happened in this very
-project, when a new module was written over aurora/portfolio/overlay.py.
+from __future__ import annotations
 
-So the core is defined by its PUBLIC SURFACE - module, callable, argument names - and that
-surface is written to a file that is committed. Verification fails if a name disappears or
-its arguments change. Additions are allowed: a peripheral part may be attached at will,
-which is exactly the requirement, while removal has to be a deliberate act that updates
-the contract in the same commit and shows up in review.
-"""
 import importlib
 import inspect
 import json
 from pathlib import Path
+import sys
 from typing import Dict, List, Optional, Tuple
 
 CONTRACT_PATH = Path(__file__).resolve().parent.parent / "docs" / "core_contract.json"
 
-# the modules whose behaviour the rest of the system is allowed to trust
 CORE_MODULES: Tuple[str, ...] = (
     "aurora.core.types",
     "aurora.execution.paper_book",
@@ -40,18 +31,36 @@ CORE_MODULES: Tuple[str, ...] = (
 )
 
 
-def _signature(obj) -> str:
+class ContractError(RuntimeError):
+    """Raised when a core module cannot be imported or its contract is invalid."""
+
+
+def _signature(obj: object) -> str:
     try:
         return str(inspect.signature(obj))
     except (TypeError, ValueError):
         return "(?)"
 
 
-def snapshot(modules: Optional[Tuple[str, ...]] = None) -> Dict[str, Dict[str, str]]:
-    """The public callables of every core module, with their argument lists."""
+def snapshot(
+    modules: Optional[Tuple[str, ...]] = None,
+    strict_imports: bool = True,
+) -> Dict[str, Dict[str, str]]:
+    """Capture public functions and classes of every core module."""
+    target_modules = modules if modules is not None else CORE_MODULES
     out: Dict[str, Dict[str, str]] = {}
-    for name in (modules or CORE_MODULES):
-        module = importlib.import_module(name)
+    import_errors: List[str] = []
+
+    for name in target_modules:
+        try:
+            module = importlib.import_module(name)
+        except Exception as exc:
+            import_errors.append(f"{name}: {exc}")
+            if strict_imports:
+                continue
+            out[name] = {}
+            continue
+
         surface: Dict[str, str] = {}
         for attr in dir(module):
             if attr.startswith("_"):
@@ -62,12 +71,18 @@ def snapshot(modules: Optional[Tuple[str, ...]] = None) -> Dict[str, Dict[str, s
             elif inspect.isclass(obj) and getattr(obj, "__module__", "") == module.__name__:
                 surface[attr] = "class"
         out[name] = surface
+
+    if strict_imports and import_errors:
+        raise ContractError("Failed to import core modules:\n - " + "\n - ".join(import_errors))
+
     return out
 
 
-def verify(current: Dict[str, Dict[str, str]],
-           contract: Dict[str, Dict[str, str]]) -> Tuple[List[str], List[str]]:
-    """Return (missing, changed). Additions are deliberately not a failure."""
+def verify(
+    current: Dict[str, Dict[str, str]],
+    contract: Dict[str, Dict[str, str]],
+) -> Tuple[List[str], List[str]]:
+    """Return (missing, changed). Additions are allowed."""
     missing: List[str] = []
     changed: List[str] = []
     for module, names in contract.items():
@@ -83,37 +98,51 @@ def verify(current: Dict[str, Dict[str, str]],
 
 
 def load(path: Optional[Path] = None) -> Dict[str, Dict[str, str]]:
-    file = path or CONTRACT_PATH
-    return json.loads(file.read_text(encoding="utf-8"))
+    file = Path(path) if path is not None else CONTRACT_PATH
+    data = json.loads(file.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ContractError("Core contract JSON must be an object mapping module -> members.")
+    return data
 
 
-def write(path: Optional[Path] = None) -> Dict[str, Dict[str, str]]:
-    """Regenerate the contract. A deliberate act, made in the same commit as the change."""
-    file = path or CONTRACT_PATH
-    snap = snapshot()
+def write(
+    path: Optional[Path] = None,
+    modules: Optional[Tuple[str, ...]] = None,
+) -> Dict[str, Dict[str, str]]:
+    """Regenerate and commit the contract file deliberately."""
+    file = Path(path) if path is not None else CONTRACT_PATH
+    snap = snapshot(modules=modules, strict_imports=True)
     file.parent.mkdir(parents=True, exist_ok=True)
-    file.write_text(json.dumps(snap, indent=1, ensure_ascii=False, sort_keys=True),
-                    encoding="utf-8")
+    file.write_text(
+        json.dumps(snap, indent=1, ensure_ascii=False, sort_keys=True),
+        encoding="utf-8",
+    )
     return snap
 
 
 def check(path: Optional[Path] = None) -> Tuple[bool, str]:
-    file = path or CONTRACT_PATH
+    file = Path(path) if path is not None else CONTRACT_PATH
     if not file.exists():
         return False, "core contract missing: run core_contract.write() and commit it"
-    missing, changed = verify(snapshot(), load(file))
+    try:
+        expected = load(file)
+        actual = snapshot(modules=tuple(expected.keys()), strict_imports=True)
+    except ContractError as exc:
+        return False, str(exc)
+
+    missing, changed = verify(actual, expected)
     if missing or changed:
-        parts = []
+        parts: List[str] = []
         if missing:
             parts.append("حذف‌شده: " + "، ".join(missing))
         if changed:
             parts.append("امضای تغییرکرده: " + "، ".join(changed))
         return False, "؛ ".join(parts)
-    return True, f"قرارداد هسته سالم: {sum(len(v) for v in load(file).values())} عضو محافظت‌شده"
+    protected_count = sum(len(v) for v in expected.values())
+    return True, f"قرارداد هسته سالم: {protected_count} عضو محافظت‌شده"
 
 
 if __name__ == "__main__":
-    import sys
     if "--write" in sys.argv:
         write()
         print("core contract written")
