@@ -1,49 +1,54 @@
-"""Customer data vault: the four categories the owner named, each with a rule.
+"""Customer data vault: four data classes with strict protection and minor-unit money."""
 
-Bank accounts, portfolio holdings, private identifiers and executed trades are not
-one kind of data. Treating them as one is how a system ends up either leaking a
-national ID or unable to compute a return. So each field carries a classification
-and the classification decides what happens to it:
+from __future__ import annotations
 
-  personal      -> pseudonymised on write; never stored in the clear
-  confidential  -> stored, never leaves the vault except as an aggregate
-  internal      -> stored and usable inside the platform
-  public        -> free to move
-
-Rules that matter more than the storage itself:
-- a personal field with no pseudonymisation key RAISES; it does not degrade to
-  writing the value, because that is the failure nobody notices.
-- the vault file is created 0600 and every write appends to the tamper-evident log,
-  so reading a customer's portfolio leaves a mark.
-- money is stored as integer minor units, never as a float: a rounding error in a
-  portfolio balance is a customer complaint, not a bug report.
-"""
-import hashlib
+from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
 import os
-import stat
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence
+import stat
+from typing import Any, Dict, List, Optional, Sequence
 
-from aurora.privacy import AuditLog, CLASSES, pseudonym, redact
+from aurora import asset_universe as au
+from aurora.privacy import AuditLog, pseudonym
+from aurora.security import redact_secrets
 
-# Field names as they arrive from brokers, banks and the platform itself.
 FIELD_POLICY: Dict[str, str] = {
     # bank
-    "iban": "personal", "sheba": "personal", "account_number": "personal",
-    "card_number": "personal", "bank_name": "confidential",
+    "iban": "personal",
+    "sheba": "personal",
+    "account_number": "personal",
+    "card_number": "personal",
+    "bank_name": "confidential",
     # identity
-    "national_id": "personal", "national_code": "personal", "passport": "personal",
-    "email": "personal", "phone": "personal", "mobile": "personal",
-    "address": "personal", "birth_date": "personal", "full_name": "personal",
+    "national_id": "personal",
+    "national_code": "personal",
+    "passport": "personal",
+    "email": "personal",
+    "phone": "personal",
+    "mobile": "personal",
+    "address": "personal",
+    "birth_date": "personal",
+    "full_name": "personal",
     # portfolio and trades
-    "customer_id": "personal", "holdings": "confidential", "positions": "confidential",
-    "cost_basis": "confidential", "pnl": "confidential", "cash_balance": "confidential",
-    "symbol": "internal", "quantity": "confidential", "price": "internal",
-    "side": "internal", "ts": "internal", "ticket_id": "internal",
+    "customer_id": "personal",
+    "holdings": "confidential",
+    "positions": "confidential",
+    "cost_basis": "confidential",
+    "pnl": "confidential",
+    "cash_balance": "confidential",
+    "symbol": "internal",
+    "quantity": "confidential",
+    "price": "internal",
+    "side": "internal",
+    "ts": "internal",
+    "ticket_id": "internal",
     # project data
-    "source": "public", "dataset": "public", "revision": "public", "note": "internal",
+    "source": "public",
+    "dataset": "public",
+    "revision": "public",
+    "note": "internal",
 }
 
 PERSONAL = tuple(k for k, v in FIELD_POLICY.items() if v == "personal")
@@ -55,19 +60,19 @@ class VaultError(RuntimeError):
 
 
 def classify(field_name: str) -> str:
-    """Unknown fields are confidential, not public: the safe default is 'do not leak'."""
+    """Unknown fields default to confidential."""
     return FIELD_POLICY.get(field_name, "confidential")
 
 
 def protect(record: Dict[str, Any], namespace: str = "customer") -> Dict[str, Any]:
-    """Return a copy safe to persist: identifiers replaced by stable tokens."""
+    """Return a copy safe to persist: personal identifiers replaced by stable tokens."""
     out: Dict[str, Any] = {}
     for k, v in record.items():
         cls = classify(k)
         if cls == "personal" and v not in (None, ""):
             try:
                 out[k] = pseudonym(str(v), namespace=namespace)
-            except RuntimeError as exc:      # no key: refuse, never write the value
+            except RuntimeError as exc:
                 raise VaultError(str(exc)) from exc
             out[f"{k}__redacted"] = True
         elif cls == "personal":
@@ -78,7 +83,7 @@ def protect(record: Dict[str, Any], namespace: str = "customer") -> Dict[str, An
 
 
 def aggregate_holdings(records: Sequence[Dict[str, Any]], by: str = "symbol") -> Dict[str, float]:
-    """What may leave the vault: exposure per instrument, with no customer attached."""
+    """Exposure per instrument with no customer attached."""
     out: Dict[str, float] = {}
     for r in records:
         key = str(r.get(by, "?"))
@@ -89,6 +94,7 @@ def aggregate_holdings(records: Sequence[Dict[str, Any]], by: str = "symbol") ->
 @dataclass
 class CustomerVault:
     """Append-only JSONL store for protected customer records."""
+
     path: Path
     log: AuditLog = field(default_factory=lambda: AuditLog(salt="customer-vault"))
 
@@ -97,49 +103,70 @@ class CustomerVault:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if not self.path.exists():
             self.path.touch()
-            os.chmod(self.path, stat.S_IRUSR | stat.S_IWUSR)   # 0600
+            os.chmod(self.path, stat.S_IRUSR | stat.S_IWUSR)
 
     def write(self, event: str, record: Dict[str, Any]) -> Dict[str, Any]:
         safe = protect(record)
-        # a second pass: belt and braces, in case a value hid inside a nested string
-        line = redact(json.dumps(safe, ensure_ascii=False, sort_keys=True))
+        line = redact_secrets(json.dumps(safe, ensure_ascii=False, sort_keys=True))
         with self.path.open("a", encoding="utf-8") as fh:
             fh.write(line + "\n")
         self.log.append(event, line)
         return safe
 
     def read_rows(self) -> List[Dict[str, Any]]:
-        self.log.append("read", f"{self.path.name}")
-        return [json.loads(l) for l in self.path.read_text(encoding="utf-8").splitlines() if l.strip()]
+        self.log.append("read", self.path.name)
+        if not self.path.exists():
+            return []
+        rows: List[Dict[str, Any]] = []
+        for idx, line in enumerate(self.path.read_text(encoding="utf-8").splitlines(), start=1):
+            if line.strip():
+                try:
+                    rows.append(json.loads(line))
+                except json.JSONDecodeError as exc:
+                    raise VaultError(f"Corrupted JSONL line {idx} in {self.path.name}") from exc
+        return rows
 
     def public_view(self, allow: Sequence[str] = ("public", "internal")) -> List[Dict[str, Any]]:
         allowed = set(allow)
-        return [{k: v for k, v in row.items() if classify(k) in allowed}
-                for row in self.read_rows()]
+        return [{k: v for k, v in row.items() if classify(k) in allowed} for row in self.read_rows()]
 
 
-# ---------------------------------------------------------- account-level money
-# Cash, fees and lot cost basis are what a customer actually loses sleep over, and
-# floats are the wrong type for them: 0.1 + 0.2 != 0.3 is a support ticket.
-MONEY_FIELDS = ("cash_balance", "cash", "fee", "fees", "commission", "cost_basis",
-                "proceeds", "dividend", "deposit", "withdrawal")
+MONEY_FIELDS = (
+    "cash_balance",
+    "cash",
+    "fee",
+    "fees",
+    "commission",
+    "cost_basis",
+    "proceeds",
+    "dividend",
+    "deposit",
+    "withdrawal",
+)
 
 
-def money(value: float, decimals: int = 2) -> int:
-    """Store money as integer minor units. Never persist a float balance."""
-    return int(round(float(value) * (10 ** decimals)))
+def money(value: Any, decimals: int = 2) -> int:
+    """Store money as integer minor units using exact decimal rounding."""
+    if decimals < 0:
+        raise ValueError("decimals must be non-negative")
+    try:
+        dec_val = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid monetary value: {value!r}") from exc
+    if not dec_val.is_finite():
+        raise ValueError("Monetary value must be finite")
+    scale = Decimal(10) ** decimals
+    return int((dec_val * scale).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
 def from_minor(units: int, decimals: int = 2) -> float:
-    return units / (10 ** decimals)
+    if decimals < 0:
+        raise ValueError("decimals must be non-negative")
+    return float(Decimal(int(units)) / (Decimal(10) ** decimals))
 
 
 def protect_account(snapshot: Dict[str, Any], namespace: str = "account") -> Dict[str, Any]:
-    """An account snapshot: identity removed, money in minor units, fees kept separately.
-
-    Fees are kept as their own field rather than folded into cash, because a
-    platform that cannot separate cost from performance cannot prove either.
-    """
+    """Protect identity fields and convert money fields to integer minor units."""
     out: Dict[str, Any] = {}
     for k, v in snapshot.items():
         if k in MONEY_FIELDS and v is not None:
@@ -152,16 +179,19 @@ def protect_account(snapshot: Dict[str, Any], namespace: str = "account") -> Dic
             except RuntimeError as exc:
                 raise VaultError(str(exc)) from exc
             out[f"{k}__redacted"] = True
+        elif cls == "personal":
+            out[k] = None
         else:
             out[k] = v
+
     gross = sum(from_minor(out.get(f, 0)) for f in ("proceeds_minor",))
     fees = from_minor(out.get("fee_minor", 0)) + from_minor(out.get("commission_minor", 0))
     if gross or fees:
         out["net_minor"] = money(gross - fees)
-        out["cost_share_pct"] = round(fees / gross * 100, 4) if gross else 0.0
+        out["cost_share_pct"] = round((fees / gross) * 100, 4) if gross else 0.0
     return out
 
 
 def account_total(rows: Sequence[Dict[str, Any]], field_name: str = "cash_balance_minor") -> int:
-    """Sum a money column across accounts without ever touching a float."""
+    """Sum an integer minor-unit column across account rows."""
     return sum(int(r.get(field_name, 0) or 0) for r in rows)
