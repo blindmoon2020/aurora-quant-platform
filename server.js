@@ -1,28 +1,45 @@
 const express = require('express');
 const crypto = require('crypto');
 const path = require('path');
-const app = express();
-const PORT = process.env.PORT || 3000;
 
-app.use(express.json());
+const app = express();
+const PORT = Number(process.env.PORT) || 3000;
+const SESSION_TTL_MS = 60 * 60 * 1000;
+
+app.use(express.json({ limit: '64kb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
-// شبیه‌سازی Secure Vault (رمزنگاری AES-256 سازمانی مطابق استاندارد Addepar)
-const ENCRYPTION_KEY = crypto.randomBytes(32); // در محیط واقعی از سرور متمرکز امن خوانده می‌شود
-const IV_LENGTH = 16;
-
-function encryptVaultData(text) {
-    let iv = crypto.randomBytes(IV_LENGTH);
-    let cipher = crypto.createCipheriv('aes-256-cbc', Buffer.from(ENCRYPTION_KEY), iv);
-    let encrypted = cipher.update(text);
-    encrypted = Buffer.concat([encrypted, cipher.final()]);
-    return iv.toString('hex') + ':' + encrypted.toString('hex');
+function loadEncryptionKey() {
+    const rawKey = (process.env.AURORA_VAULT_ENCRYPTION_KEY || '').trim();
+    if (rawKey) {
+        if (/^[0-9a-fA-F]{64}$/.test(rawKey)) {
+            return Buffer.from(rawKey, 'hex');
+        }
+        const b64 = Buffer.from(rawKey, 'base64');
+        if (b64.length === 32) {
+            return b64;
+        }
+        throw new Error('AURORA_VAULT_ENCRYPTION_KEY must be a 32-byte hex or base64 key');
+    }
+    return crypto.randomBytes(32);
 }
 
-// دیتابیس ایمن موقت حافظه هسته (در سطح سرور)
-let coreMemoryVault = {
+const ENCRYPTION_KEY = loadEncryptionKey();
+const IV_LENGTH = 12;
+
+function encryptVaultData(obj) {
+    const iv = crypto.randomBytes(IV_LENGTH);
+    const cipher = crypto.createCipheriv('aes-256-gcm', ENCRYPTION_KEY, iv);
+    const plaintext = Buffer.from(JSON.stringify(obj), 'utf8');
+    const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return `${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
+}
+
+let sessionState = {
     authVerified: false,
-    userProfile: "Pending KYC",
+    expiresAt: 0,
+    userProfile: 'Pending KYC',
     activeAAV: 50000,
     portfolio: [
         { symbol: 'XAUUSD', exchange: 'COMEX', current: 25, target: 30, basePrice: 2045.50 },
@@ -31,36 +48,47 @@ let coreMemoryVault = {
     ]
 };
 
-// API: تایید تست روانشناسی و گشایش پایانه امن
+function hasActiveSession() {
+    return sessionState.authVerified && Date.now() < sessionState.expiresAt;
+}
+
 app.post('/api/auth/verify-psych', (req, res) => {
-    const { riskScore } = req.body;
-    coreMemoryVault.authVerified = true;
-    coreMemoryVault.userProfile = riskScore === '1' ? "Ultra-Conservative" : "Institutional Balanced";
-    
-    res.json({
+    const riskScore = String(req.body?.riskScore ?? '');
+    if (!['1', '2', '3'].includes(riskScore)) {
+        return res.status(400).json({ error: 'Invalid riskScore value' });
+    }
+    sessionState.authVerified = true;
+    sessionState.expiresAt = Date.now() + SESSION_TTL_MS;
+    sessionState.userProfile = riskScore === '1' ? 'Ultra-Conservative' : 'Institutional Balanced';
+
+    return res.json({
         success: true,
-        message: "Institutional Vault Unlocked",
-        encryptedToken: encryptVaultData(JSON.stringify(coreMemoryVault))
+        message: 'Institutional Vault Unlocked',
+        encryptedToken: encryptVaultData({
+            userProfile: sessionState.userProfile,
+            activeAAV: sessionState.activeAAV,
+            expiresAt: sessionState.expiresAt
+        })
     });
 });
 
-// API: دریافت داده‌های سبد از سرور (جلوگیری از دستکاری کلاینت)
 app.get('/api/portfolio/data', (req, res) => {
-    if (!coreMemoryVault.authVerified) {
-        return res.status(403).json({ error: "Access Denied: Zero-Trust Security Policy Enforced" });
+    if (!hasActiveSession()) {
+        return res.status(403).json({ error: 'Access Denied: Zero-Trust Security Policy Enforced' });
     }
-    res.json(coreMemoryVault);
+    return res.json(sessionState);
 });
 
-// API: اعمال سرمایه جدید (AAV) در سرور
 app.post('/api/portfolio/update-capital', (req, res) => {
-    const { newAAV } = req.body;
-    if (newAAV && !isNaN(newAAV)) {
-        coreMemoryVault.activeAAV = parseFloat(newAAV);
-        res.json({ success: true, activeAAV: coreMemoryVault.activeAAV });
-    } else {
-        res.status(400).json({ error: "Invalid Capital Value" });
+    if (!hasActiveSession()) {
+        return res.status(403).json({ error: 'Access Denied: Session required' });
     }
+    const parsed = Number(req.body?.newAAV);
+    if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 1e12) {
+        return res.status(400).json({ error: 'Invalid Capital Value' });
+    }
+    sessionState.activeAAV = parsed;
+    return res.json({ success: true, activeAAV: sessionState.activeAAV });
 });
 
 app.listen(PORT, () => {
